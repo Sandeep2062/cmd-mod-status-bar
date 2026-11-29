@@ -3,13 +3,14 @@
 Status bar footer with live limits, compaction-aware context, workspace tab titling, and screen keep-awake for [Command Code](https://commandcode.ai).
 
 ```text
-PixVault (main) · deepseek-v4.1-flash (high) · ctx 95k/1M · 9% · 5h: 1% (4h 47m) · wk: 10% (6d 3h)
+PixVault (main) · deepseek-v4.1-flash (high) · ctx 95k/1M · 10% · 70% cached · 5h: 1% (4h 47m) · wk: 10% (6d 3h)
 ```
 
 ## Features
 
 - **Rolling Limits**: Displays 5-hour and weekly usage percentages and reset countdowns fetched directly from the Command Code billing API.
-- **Accurate Context Tracking**: Mirrors Command Code's `/context` breakdown — estimated conversation messages, memory files (`AGENTS.md` layers), built-in tools, and loaded skills. Messages are normalized exactly like the harness: tool results keep only their text, images are sized by dimensions, so embedded screenshots never inflate the count. Compaction-aware reconstruction keeps the estimate correct on resumed sessions and after `/compact`.
+- **Accurate Context Tracking**: Mirrors Command Code's `/context` breakdown — estimated conversation messages, memory files (`AGENTS.md` layers), built-in tools, and loaded skills. Messages are normalized exactly like the harness: tool results keep only their text, images are sized by dimensions, so embedded screenshots never inflate the count. Compaction-aware reconstruction keeps the estimate correct on resumed sessions and after `/compact`. Aligns with Command Code Desktop: it prioritizes live host/API input measurements, shows `~` when the count is estimated before the first model call, anchors resumed sessions on the real `inputTokens`, and avoids stale pre-compaction counts.
+- **Cache Hit Percentage**: Displays the cumulative active-branch prompt cache hit rate (`% cached`) from live `model_request_end` usage and session logs, matching Command Code Desktop.
 - **Dynamic Model Tracking**: Automatically displays current active model and reasoning effort.
 - **Screen & Laptop Keep-Awake**: Automatically prevents your laptop from sleeping and keeps the screen awake while Command Code is actively running or thinking (using native Windows `SetThreadExecutionState`, macOS `caffeinate`, or Linux `systemd-inhibit`), cleanly releasing sleep locks when idle.
 - **Workspace Tab Titling**: Sets terminal tab titles to the workspace git repository name, with sequential numbering for duplicate sessions (`PixVault`, `PixVault (2)`). Dead session PIDs are automatically cleaned up on exit.
@@ -28,7 +29,7 @@ cmd mods add Sandeep2062/cmd-mod-status-bar -g
 Or from local checkout:
 
 ```bash
-cmd mods add ./cmd-mod-status-bar -g
+cmd mods add /path/to/cmd-mod-status-bar -g
 ```
 
 ## Recommended Configuration
