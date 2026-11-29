@@ -29,13 +29,20 @@ function formatContextTokenCount(e) {
   return Number.isInteger(n) ? `${n.toFixed(0)}k` : `${n.toFixed(1)}k`;
 }
 
-function formatTokens(tokens, limit = 1000000) {
-  if (typeof tokens !== 'number' || isNaN(tokens) || tokens <= 0) return 'ctx 0k/1M · 0%';
-  const kTokens = formatContextTokenCount(tokens);
+function formatTokens(tokens, limit = 1000000, isEstimated = false) {
   const maxLimit = (typeof limit === 'number' && limit > 0) ? limit : 1000000;
-  const pct = Math.round((tokens / maxLimit) * 100);
   const limitStr = formatContextTokenCount(maxLimit);
-  return `ctx ${kTokens}/${limitStr} · ${pct}%`;
+  if (typeof tokens !== 'number' || isNaN(tokens) || tokens <= 0) return `ctx 0k/${limitStr} · 0%`;
+  const kTokens = formatContextTokenCount(tokens);
+  const usedStr = isEstimated ? `~${kTokens}` : kTokens;
+  const pct = Math.round(Math.min(100, Math.max(0, (tokens / maxLimit) * 100)));
+  return `ctx ${usedStr}/${limitStr} · ${pct}%`;
+}
+
+function computeCacheHitPercent(totalInput, totalCacheRead) {
+  if (typeof totalInput !== 'number' || !isFinite(totalInput) || totalInput <= 0) return null;
+  if (typeof totalCacheRead !== 'number' || !isFinite(totalCacheRead) || totalCacheRead <= 0) return 0;
+  return Math.min(100, (totalCacheRead / totalInput) * 100);
 }
 
 function findRepoInfo(startDir = process.cwd()) {
@@ -344,7 +351,8 @@ function listSessionFiles(projectStore) {
     .filter(f => f.endsWith('.jsonl') && !f.includes('checkpoint'))
     .map(f => {
       const filePath = path.join(projectStore, f);
-      return { name: f, path: filePath, mtime: fs.statSync(filePath).mtimeMs };
+      const st = fs.statSync(filePath);
+      return { name: f, path: filePath, mtime: st.mtimeMs, size: st.size };
     })
     .sort((a, b) => b.mtime - a.mtime);
 }
@@ -432,7 +440,7 @@ function getMemorySignature(files) {
   }).join(':');
 }
 
-function getLatestContextUsage(workingDir = process.cwd(), liveSessionId = null, memoryFiles = null) {
+function getLatestContextUsage(workingDir = process.cwd(), liveSessionId = null, memoryFiles = null, limit = null) {
   try {
     const projectStore = getProjectStoreDir(workingDir);
     if (!fs.existsSync(projectStore)) return null;
@@ -469,22 +477,78 @@ function getLatestContextUsage(workingDir = process.cwd(), liveSessionId = null,
 
     // Mirrors Command Code's /context breakdown: estimated messages, memory
     // files, and the built-in tools + loaded skills baseline.
-    const messagesTokens = estimateConversationTokens(keptEntries, stripIds);
     const memoryTokens = estimateMemoryTokens(memoryFiles || getMemoryFiles(workingDir));
-    const tokens = messagesTokens + memoryTokens + SYSTEM_TOOLS_AND_SKILLS;
 
-    // Sanity anchor: a real session can never exceed its own context window,
-    // so keep the last recorded API input size to fall back on.
-    let realTokens = 0;
+    // Anchor on the last real API input size whenever the current branch has
+    // one. Everything after that entry is estimated on top of it, so the gauge
+    // tracks the recorded prompt instead of a full re-estimate.
+    let anchorIdx = -1;
+    let anchorInputTokens = 0;
     for (let i = keptEntries.length - 1; i >= (hasCompaction ? 1 : 0); i--) {
       const usage = keptEntries[i].usage;
-      if (usage && typeof usage.inputTokens === 'number' && usage.inputTokens > 0) {
-        realTokens = usage.inputTokens;
+      if (usage && typeof usage.inputTokens === 'number' && isFinite(usage.inputTokens) && usage.inputTokens > 0) {
+        anchorIdx = i;
+        anchorInputTokens = usage.inputTokens;
         break;
       }
     }
 
-    return { tokens, realTokens, file: target.name, mtime: target.mtime };
+    let tokens;
+    let isEstimated;
+    if (anchorIdx >= 0) {
+      let anchored = anchorInputTokens + estimateConversationTokens(keptEntries.slice(anchorIdx), stripIds);
+      if (typeof limit === 'number' && limit > 0 && anchored > limit * 1.05 && anchorInputTokens <= limit) {
+        anchored = anchorInputTokens;
+      }
+      tokens = anchored;
+      isEstimated = false;
+    } else {
+      const messagesTokens = estimateConversationTokens(keptEntries, stripIds);
+      tokens = messagesTokens + memoryTokens + SYSTEM_TOOLS_AND_SKILLS;
+      isEstimated = true;
+    }
+
+    const branchUsage = { input: 0, cacheRead: 0, assistantUsageCount: 0 };
+    for (const e of pathEntries) {
+      if (!e.usage) continue;
+      if (e.type === 'message' && e.message?.role !== 'assistant') continue;
+      const input = typeof e.usage.inputTokens === 'number' && isFinite(e.usage.inputTokens) ? e.usage.inputTokens : 0;
+      const cacheRead = typeof e.usage.cacheReadTokens === 'number' && isFinite(e.usage.cacheReadTokens) ? e.usage.cacheReadTokens : 0;
+      if (input > 0 || cacheRead > 0) {
+        branchUsage.input += input;
+        branchUsage.cacheRead += cacheRead;
+        branchUsage.assistantUsageCount++;
+      }
+    }
+    const cacheHitPercent = computeCacheHitPercent(branchUsage.input, branchUsage.cacheRead);
+
+    let model = null;
+    let effort = null;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (!model) {
+        if (e.type === 'model_change' && typeof e.model === 'string') model = e.model;
+        else if (e.type === 'message' && e.message?.role === 'assistant' && typeof e.model === 'string') model = e.model;
+      }
+      if (!effort) {
+        if (e.type === 'effort_change' && typeof e.effort === 'string') effort = e.effort;
+        else if (e.type === 'message' && e.message?.role === 'assistant' && typeof e.effort === 'string') effort = e.effort;
+      }
+      if (model && effort) break;
+    }
+
+    return {
+      tokens,
+      isEstimated,
+      realTokens: anchorInputTokens,
+      model,
+      effort,
+      file: target.name,
+      mtime: target.mtime,
+      size: target.size,
+      branchUsage,
+      cacheHitPercent
+    };
   } catch {}
   return null;
 }
@@ -611,10 +675,13 @@ export default function statusBarMod(cmd) {
   const authKey = getAuthKey();
   let diskCache = null;
   let lastKnownLimit = 1000000;
-  let lastMtime = 0;
   let activeModel = null;
+  let activeEffort = null;
   let checkTimer = null;
   let billingTimer = null;
+  let syncedAssistantCount = null;
+  let lastEventInputTokens = 0;
+  let liveUsageDeltas = [];
 
   const limits = {
     fiveHour: { pct: 0, resetAt: null },
@@ -673,6 +740,16 @@ export default function statusBarMod(cmd) {
     try {
       const session = cmd.session;
       if (session && typeof session.id === 'string' && session.id) return session.id;
+      if (session && typeof session.getSessionId === 'function') {
+        const id = session.getSessionId();
+        if (typeof id === 'string' && id) return id;
+      }
+    } catch {}
+    try {
+      if (typeof cmd.getSessionId === 'function') {
+        const id = cmd.getSessionId();
+        if (typeof id === 'string' && id) return id;
+      }
     } catch {}
     return null;
   }
@@ -682,14 +759,29 @@ export default function statusBarMod(cmd) {
       if (typeof cmd.getContextUsage !== 'function') return null;
       const cu = cmd.getContextUsage();
       if (!cu) return null;
-      const limit = (typeof cu.contextWindow === 'number' && cu.contextWindow > 0)
+      const limit = (typeof cu.contextWindow === 'number' && isFinite(cu.contextWindow) && cu.contextWindow > 0)
         ? cu.contextWindow
-        : (typeof cu.contextLimit === 'number' && cu.contextLimit > 0 ? cu.contextLimit : null);
+        : (typeof cu.contextLimit === 'number' && isFinite(cu.contextLimit) && cu.contextLimit > 0 ? cu.contextLimit : null);
       if (limit) lastKnownLimit = limit;
-      if (typeof cu.tokens !== 'number' || cu.tokens <= 0) return null;
+      if (typeof cu.tokens !== 'number' || !isFinite(cu.tokens) || cu.tokens <= 0) return null;
       return { tokens: cu.tokens, limit: limit || lastKnownLimit };
     } catch {}
     return null;
+  }
+
+  function syncLiveUsage(disk) {
+    const diskCount = (disk && disk.branchUsage && typeof disk.branchUsage.assistantUsageCount === 'number')
+      ? disk.branchUsage.assistantUsageCount
+      : 0;
+    if (syncedAssistantCount === null) {
+      syncedAssistantCount = diskCount;
+    } else if (diskCount > syncedAssistantCount) {
+      liveUsageDeltas.splice(0, diskCount - syncedAssistantCount);
+      syncedAssistantCount = diskCount;
+    } else if (diskCount < syncedAssistantCount) {
+      syncedAssistantCount = diskCount;
+      liveUsageDeltas.length = 0;
+    }
   }
 
   function getDiskContextUsage(workingDir) {
@@ -703,13 +795,24 @@ export default function statusBarMod(cmd) {
       const target = (liveSessionId && files.find(f => f.name === `${liveSessionId}.jsonl`)) || files[0];
       const memoryFiles = getMemoryFiles(workingDir);
       const memorySig = getMemorySignature(memoryFiles);
+      const normDir = path.resolve(workingDir);
       if (diskCache && diskCache.file === target.name && diskCache.mtime === target.mtime &&
-          diskCache.memorySig === memorySig) {
+          diskCache.size === target.size && diskCache.memorySig === memorySig &&
+          diskCache.workingDir === normDir && diskCache.liveSessionId === liveSessionId) {
         return diskCache.value;
       }
 
-      const value = getLatestContextUsage(workingDir, liveSessionId, memoryFiles);
-      diskCache = { file: target.name, mtime: target.mtime, memorySig, value };
+      const value = getLatestContextUsage(workingDir, liveSessionId, memoryFiles, lastKnownLimit);
+      syncLiveUsage(value);
+      diskCache = {
+        file: target.name,
+        mtime: target.mtime,
+        size: target.size,
+        memorySig,
+        workingDir: normDir,
+        liveSessionId,
+        value
+      };
       return value;
     } catch {}
     return null;
@@ -720,33 +823,62 @@ export default function statusBarMod(cmd) {
     const limit = (host && host.limit) || lastKnownLimit;
 
     const disk = getDiskContextUsage(workingDir);
-    if (disk) {
-      const tokens = (disk.tokens > limit * 1.05 && disk.realTokens > 0)
-        ? disk.realTokens
-        : disk.tokens;
-      return formatTokens(tokens, limit);
+    const hostTokens = (host && typeof host.tokens === 'number' && isFinite(host.tokens) && host.tokens > 0) ? host.tokens : 0;
+    const diskTokens = (disk && typeof disk.tokens === 'number' && isFinite(disk.tokens) && disk.tokens > 0) ? disk.tokens : 0;
+
+    let tokens;
+    let isEstimated;
+    if (hostTokens > 0) {
+      tokens = hostTokens;
+      isEstimated = false;
+    } else if (lastEventInputTokens > 0) {
+      tokens = lastEventInputTokens;
+      isEstimated = false;
+    } else if (diskTokens > 0) {
+      tokens = diskTokens;
+      isEstimated = disk.isEstimated === true;
+    } else {
+      tokens = estimateMemoryTokens(getMemoryFiles(workingDir)) + SYSTEM_TOOLS_AND_SKILLS;
+      isEstimated = true;
     }
 
-    const tokens = estimateMemoryTokens(getMemoryFiles(workingDir)) + SYSTEM_TOOLS_AND_SKILLS;
-    return formatTokens(tokens, limit);
+    let totalInput = (disk && disk.branchUsage && typeof disk.branchUsage.input === 'number') ? disk.branchUsage.input : 0;
+    let totalCacheRead = (disk && disk.branchUsage && typeof disk.branchUsage.cacheRead === 'number') ? disk.branchUsage.cacheRead : 0;
+    for (const delta of liveUsageDeltas) {
+      if (typeof delta.input === 'number' && isFinite(delta.input) && delta.input > 0) totalInput += delta.input;
+      if (typeof delta.cacheRead === 'number' && isFinite(delta.cacheRead) && delta.cacheRead > 0) totalCacheRead += delta.cacheRead;
+    }
+    const cacheHitPercent = computeCacheHitPercent(totalInput, totalCacheRead);
+
+    return {
+      ctxUsage: formatTokens(tokens, limit, isEstimated),
+      cacheHit: cacheHitPercent === null ? null : `${Math.round(cacheHitPercent)}% cached`
+    };
   }
 
-  function getModelDisplay() {
+  function getModelDisplay(workingDir) {
     let m = null;
     try {
       if (typeof cmd.getModel === 'function') m = cmd.getModel();
     } catch {}
     if (!m && activeModel) m = activeModel;
-    if (!m) m = 'deepseek-v4.1-flash';
-
-    if (typeof m === 'string' && m.includes('/')) {
-      m = m.split('/').pop();
-    }
 
     let eff = null;
     try {
       if (typeof cmd.getEffort === 'function') eff = cmd.getEffort();
     } catch {}
+    if (!eff && activeEffort) eff = activeEffort;
+
+    if ((!m || !eff) && workingDir) {
+      const disk = getDiskContextUsage(workingDir);
+      if (!m && disk && disk.model) m = disk.model;
+      if (!eff && disk && disk.effort) eff = disk.effort;
+    }
+
+    if (!m) m = 'model?';
+    if (typeof m === 'string' && m.includes('/')) {
+      m = m.split('/').pop();
+    }
 
     return eff ? `${m} (${eff})` : m;
   }
@@ -755,17 +887,9 @@ export default function statusBarMod(cmd) {
     try {
       applyTabTitle();
       const workingDir = cmd.cwd || process.cwd();
-      const projectStore = getProjectStoreDir(workingDir);
-      if (fs.existsSync(projectStore)) {
-        const files = listSessionFiles(projectStore);
-        if (files.length > 0 && files[0].mtime !== lastMtime) {
-          lastMtime = files[0].mtime;
-          diskCache = null;
-          getDiskContextUsage(workingDir);
-          if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
-            cmd.ui.refreshWidgets();
-          }
-        }
+      getDiskContextUsage(workingDir);
+      if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
+        cmd.ui.refreshWidgets();
       }
     } catch {}
   }
@@ -788,16 +912,17 @@ export default function statusBarMod(cmd) {
         const workingDir = cmd.cwd || process.cwd();
         const { repoName, branch } = findRepoInfo(workingDir);
         const ctxUsage = getActiveContextUsage(workingDir);
+        const ctxParts = [ctxUsage.ctxUsage, ctxUsage.cacheHit].filter(Boolean).join(' · ');
 
         const branchPart = branch ? ` (${branch})` : '';
         const partProject = `${repoName}${branchPart}`;
-        const partModel = getModelDisplay();
+        const partModel = getModelDisplay(workingDir);
 
         const detailed = termWidth >= 120;
         const { fhStr, wkStr } = updateLimitsStrings(detailed);
         const limitsCombined = `${fhStr} · ${wkStr}`;
 
-        const partsRight = [ctxUsage, limitsCombined].filter(Boolean).join(' · ');
+        const partsRight = [ctxParts, limitsCombined].filter(Boolean).join(' · ');
 
         const singleLine = `${partProject} · ${partModel} · ${partsRight}`;
         if (singleLine.length <= termWidth - 4) {
@@ -805,7 +930,7 @@ export default function statusBarMod(cmd) {
         }
 
         const compactLimits = updateLimitsStrings(false);
-        const compactRight = [ctxUsage, `${compactLimits.fhStr} · ${compactLimits.wkStr}`].filter(Boolean).join(' · ');
+        const compactRight = [ctxParts, `${compactLimits.fhStr} · ${compactLimits.wkStr}`].filter(Boolean).join(' · ');
         const line1 = `${partProject} · ${partModel}`;
         const line2 = (partsRight.length <= termWidth - 4) ? partsRight : compactRight;
 
@@ -824,6 +949,7 @@ export default function statusBarMod(cmd) {
 
   applyTabTitle();
   refreshUsage();
+  getDiskContextUsage(cmd.cwd || process.cwd());
 
   if (typeof cmd.on === 'function') {
     cmd.on('run_start', () => {
@@ -836,7 +962,11 @@ export default function statusBarMod(cmd) {
       applyTabTitle();
     });
 
-    cmd.on('turn_end', () => {
+    cmd.on('turn_end', (evt) => {
+      if (evt && evt.usage && typeof evt.usage.inputTokens === 'number' && evt.usage.inputTokens > 0) {
+        lastEventInputTokens = evt.usage.inputTokens;
+      }
+      diskCache = null;
       pollContextAndTitle();
     });
 
@@ -856,9 +986,45 @@ export default function statusBarMod(cmd) {
       }
     });
 
+    cmd.on('model_request_end', (evt) => {
+      if (evt && typeof evt.model === 'string') activeModel = evt.model;
+      if (evt && evt.usage) {
+        const input = typeof evt.usage.inputTokens === 'number' && isFinite(evt.usage.inputTokens) ? evt.usage.inputTokens : 0;
+        const cacheRead = typeof evt.usage.cacheReadTokens === 'number' && isFinite(evt.usage.cacheReadTokens) ? evt.usage.cacheReadTokens : 0;
+        if (input > 0) lastEventInputTokens = input;
+        liveUsageDeltas.push({ input, cacheRead });
+      }
+      if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
+        cmd.ui.refreshWidgets();
+      }
+    });
+
+    cmd.on('config_setting_changed', (evt) => {
+      if (!evt) return;
+      if (evt.setting === 'model' && typeof evt.value === 'string') {
+        activeModel = evt.value;
+        activeEffort = null;
+      } else if (evt.setting === 'effort' && typeof evt.value === 'string') {
+        activeEffort = evt.value;
+      } else {
+        return;
+      }
+      if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
+        cmd.ui.refreshWidgets();
+      }
+    });
+
+    cmd.on('compaction_start', () => {
+      try {
+        diskCache = null;
+        lastEventInputTokens = 0;
+      } catch {}
+    });
+
     cmd.on('compaction_outcome', () => {
       try {
         diskCache = null;
+        lastEventInputTokens = 0;
         if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
           cmd.ui.refreshWidgets();
         }
@@ -868,6 +1034,18 @@ export default function statusBarMod(cmd) {
     cmd.on('compaction_done', () => {
       try {
         diskCache = null;
+        lastEventInputTokens = 0;
+        pollContextAndTitle();
+      } catch {}
+    });
+
+    cmd.on('session_start', () => {
+      try {
+        diskCache = null;
+        lastEventInputTokens = 0;
+        liveUsageDeltas = [];
+        syncedAssistantCount = null;
+        getDiskContextUsage(cmd.cwd || process.cwd());
         pollContextAndTitle();
       } catch {}
     });
@@ -892,3 +1070,5 @@ export default function statusBarMod(cmd) {
     if (typeof billingTimer.unref === 'function') billingTimer.unref();
   }
 }
+
+export { formatTokens, computeCacheHitPercent, getLatestContextUsage, reconstructContextEntries };
