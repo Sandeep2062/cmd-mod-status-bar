@@ -45,6 +45,17 @@ function computeCacheHitPercent(totalInput, totalCacheRead) {
   return Math.min(100, (totalCacheRead / totalInput) * 100);
 }
 
+function formatActivityStatus({ isRunning, isCompacting, pendingInteraction, isIdle }) {
+  const effectiveRunning = (typeof isIdle === 'boolean')
+    ? (!isIdle && !isCompacting)
+    : Boolean(isRunning);
+  if (pendingInteraction === 'permission') return '◔ awaiting approval';
+  if (pendingInteraction === 'question') return '◔ awaiting input';
+  if (isCompacting) return '◐ compacting';
+  if (effectiveRunning) return '● running';
+  return '○ awaiting instruction';
+}
+
 function findRepoInfo(startDir = process.cwd()) {
   let curr = path.resolve(startDir);
   let repoName = path.basename(curr);
@@ -682,11 +693,39 @@ export default function statusBarMod(cmd) {
   let syncedAssistantCount = null;
   let lastEventInputTokens = 0;
   let liveUsageDeltas = [];
+  let isRunning = false;
+  let isCompacting = false;
+  let pendingInteractions = [];
 
   const limits = {
     fiveHour: { pct: 0, resetAt: null },
     weekly: { pct: 0, resetAt: null }
   };
+
+  function refreshUi() {
+    try {
+      if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
+        cmd.ui.refreshWidgets();
+      }
+    } catch {}
+  }
+
+  function getActivityStatus() {
+    let isIdle;
+    try {
+      isIdle = typeof cmd.isIdle === 'function' ? cmd.isIdle() : undefined;
+    } catch {}
+    if (isIdle === true && !isCompacting) {
+      isRunning = false;
+      pendingInteractions = [];
+    }
+    return formatActivityStatus({
+      isRunning,
+      isCompacting,
+      pendingInteraction: pendingInteractions[pendingInteractions.length - 1] || null,
+      isIdle
+    });
+  }
 
   function updateLimitsStrings(detailed = false) {
     const now = Date.now();
@@ -917,6 +956,7 @@ export default function statusBarMod(cmd) {
         const branchPart = branch ? ` (${branch})` : '';
         const partProject = `${repoName}${branchPart}`;
         const partModel = getModelDisplay(workingDir);
+        const partStatus = getActivityStatus();
 
         const detailed = termWidth >= 120;
         const { fhStr, wkStr } = updateLimitsStrings(detailed);
@@ -924,7 +964,7 @@ export default function statusBarMod(cmd) {
 
         const partsRight = [ctxParts, limitsCombined].filter(Boolean).join(' · ');
 
-        const singleLine = `${partProject} · ${partModel} · ${partsRight}`;
+        const singleLine = `${partProject} · ${partModel} · ${partStatus} · ${partsRight}`;
         if (singleLine.length <= termWidth - 4) {
           return [singleLine];
         }
@@ -932,16 +972,28 @@ export default function statusBarMod(cmd) {
         const compactLimits = updateLimitsStrings(false);
         const compactRight = [ctxParts, `${compactLimits.fhStr} · ${compactLimits.wkStr}`].filter(Boolean).join(' · ');
         const line1 = `${partProject} · ${partModel}`;
-        const line2 = (partsRight.length <= termWidth - 4) ? partsRight : compactRight;
+        const rightLine = (partsRight.length <= termWidth - 4) ? partsRight : compactRight;
 
-        if (line1.length <= termWidth - 4 && line2.length <= termWidth - 4) {
-          return [line1, line2];
+        const statusLine1 = `${partProject} · ${partModel} · ${partStatus}`;
+        if (statusLine1.length <= termWidth - 4 && rightLine.length <= termWidth - 4) {
+          return [statusLine1, rightLine];
+        }
+
+        const balancedLine2 = `${partStatus} · ${compactRight}`;
+        if (line1.length <= termWidth - 4 && balancedLine2.length <= termWidth - 4) {
+          return [line1, balancedLine2];
+        }
+
+        const statusLine2 = `${partModel} · ${partStatus}`;
+        if (partProject.length <= termWidth - 4 && statusLine2.length <= termWidth - 4 && rightLine.length <= termWidth - 4) {
+          return [partProject, statusLine2, rightLine];
         }
 
         return [
           partProject,
           partModel,
-          line2
+          partStatus,
+          compactRight
         ];
       }
     });
@@ -954,11 +1006,15 @@ export default function statusBarMod(cmd) {
   if (typeof cmd.on === 'function') {
     cmd.on('run_start', () => {
       stayAwake.acquire();
+      isRunning = true;
+      refreshUi();
       applyTabTitle();
     });
 
     cmd.on('turn_start', () => {
       stayAwake.acquire();
+      isRunning = true;
+      refreshUi();
       applyTabTitle();
     });
 
@@ -971,19 +1027,34 @@ export default function statusBarMod(cmd) {
     });
 
     cmd.on('run_end', () => {
+      isRunning = false;
+      isCompacting = false;
+      pendingInteractions = [];
+      refreshUi();
       stayAwake.release();
       applyTabTitle();
       pollContextAndTitle();
       refreshUsage();
     });
 
+    cmd.on('run_error', () => {
+      isRunning = false;
+      isCompacting = false;
+      pendingInteractions = [];
+      refreshUi();
+    });
+
+    cmd.on('interrupted', () => {
+      isRunning = false;
+      isCompacting = false;
+      pendingInteractions = [];
+      refreshUi();
+    });
+
     cmd.on('model_request_start', (evt) => {
-      if (evt && evt.model) {
-        activeModel = evt.model;
-        if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
-          cmd.ui.refreshWidgets();
-        }
-      }
+      isRunning = true;
+      if (evt && evt.model) activeModel = evt.model;
+      refreshUi();
     });
 
     cmd.on('model_request_end', (evt) => {
@@ -997,6 +1068,27 @@ export default function statusBarMod(cmd) {
       if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
         cmd.ui.refreshWidgets();
       }
+    });
+
+    cmd.on('interaction_requested', (evt) => {
+      pendingInteractions.push(evt && evt.kind === 'permission' ? 'permission' : 'question');
+      refreshUi();
+    });
+
+    cmd.on('interaction_resolved', (evt) => {
+      const kind = evt && (evt.kind === 'permission' || evt.kind === 'question') ? evt.kind : null;
+      let removed = false;
+      if (kind) {
+        for (let i = pendingInteractions.length - 1; i >= 0; i--) {
+          if (pendingInteractions[i] === kind) {
+            pendingInteractions.splice(i, 1);
+            removed = true;
+            break;
+          }
+        }
+      }
+      if (!removed) pendingInteractions.pop();
+      refreshUi();
     });
 
     cmd.on('config_setting_changed', (evt) => {
@@ -1016,41 +1108,54 @@ export default function statusBarMod(cmd) {
 
     cmd.on('compaction_start', () => {
       try {
+        isCompacting = true;
         diskCache = null;
         lastEventInputTokens = 0;
+        refreshUi();
       } catch {}
     });
 
     cmd.on('compaction_outcome', () => {
       try {
+        isCompacting = false;
         diskCache = null;
         lastEventInputTokens = 0;
-        if (cmd.ui && typeof cmd.ui.refreshWidgets === 'function') {
-          cmd.ui.refreshWidgets();
-        }
+        refreshUi();
       } catch {}
     });
 
     cmd.on('compaction_done', () => {
       try {
+        isCompacting = false;
         diskCache = null;
         lastEventInputTokens = 0;
+        refreshUi();
         pollContextAndTitle();
       } catch {}
     });
 
     cmd.on('session_start', () => {
       try {
+        isRunning = false;
+        isCompacting = false;
+        pendingInteractions = [];
         diskCache = null;
         lastEventInputTokens = 0;
         liveUsageDeltas = [];
         syncedAssistantCount = null;
         getDiskContextUsage(cmd.cwd || process.cwd());
+        refreshUi();
         pollContextAndTitle();
       } catch {}
     });
 
-    cmd.on('session_shutdown', teardown);
+    cmd.on('session_shutdown', () => {
+      isRunning = false;
+      isCompacting = false;
+      pendingInteractions = [];
+      refreshUi();
+      teardown();
+    });
   }
 
   if (cmd.clock && typeof cmd.clock.every === 'function') {
@@ -1071,4 +1176,4 @@ export default function statusBarMod(cmd) {
   }
 }
 
-export { formatTokens, computeCacheHitPercent, getLatestContextUsage, reconstructContextEntries };
+export { formatTokens, computeCacheHitPercent, getLatestContextUsage, reconstructContextEntries, formatActivityStatus };

@@ -3,7 +3,7 @@
 Status bar footer with live limits, compaction-aware context, workspace tab titling, and screen keep-awake for [Command Code](https://commandcode.ai).
 
 ```text
-PixVault (main) · deepseek-v4.1-flash (high) · ctx 95k/1M · 10% · 70% cached · 5h: 1% (4h 47m) · wk: 10% (6d 3h)
+PixVault (main) · deepseek-v4.1-flash (high) · ● running · ctx 95k/1M · 10% · 70% cached · 5h: 1% (4h 47m) · wk: 10% (6d 3h)
 ```
 
 ## Features
@@ -12,6 +12,7 @@ PixVault (main) · deepseek-v4.1-flash (high) · ctx 95k/1M · 10% · 70% cached
 - **Accurate Context Tracking**: Mirrors Command Code's `/context` breakdown — estimated conversation messages, memory files (`AGENTS.md` layers), built-in tools, and loaded skills. Messages are normalized exactly like the harness: tool results keep only their text, images are sized by dimensions, so embedded screenshots never inflate the count. Compaction-aware reconstruction keeps the estimate correct on resumed sessions and after `/compact`. Aligns with Command Code Desktop: it prioritizes live host/API input measurements, shows `~` when the count is estimated before the first model call, anchors resumed sessions on the real `inputTokens`, and avoids stale pre-compaction counts.
 - **Cache Hit Percentage**: Displays the cumulative active-branch prompt cache hit rate (`% cached`) from live `model_request_end` usage and session logs, matching Command Code Desktop.
 - **Dynamic Model Tracking**: Automatically displays current active model and reasoning effort.
+- **Live Activity Status**: Shows what the agent is doing right now — driven by lifecycle events and `cmd.isIdle()`. States: `● running`, `◐ compacting`, `◔ awaiting approval`, `◔ awaiting input`, and `○ awaiting instruction`.
 - **Screen & Laptop Keep-Awake**: Automatically prevents your laptop from sleeping and keeps the screen awake while Command Code is actively running or thinking (using native Windows `SetThreadExecutionState`, macOS `caffeinate`, or Linux `systemd-inhibit`), cleanly releasing sleep locks when idle.
 - **Workspace Tab Titling**: Sets terminal tab titles to the workspace git repository name, with sequential numbering for duplicate sessions (`PixVault`, `PixVault (2)`). Dead session PIDs are automatically cleaned up on exit.
 - **Pure Observer Pattern**: Uses safe `cmd.on` lifecycle events with zero state mutations or risky hooks.
